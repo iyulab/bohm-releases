@@ -21,6 +21,8 @@
 #
 #   macos-build (no credential) → macos-sign: dispatch, wait → the draft holds the Windows installer and the macOS files
 #
+# The company server image (Linux container, amd64 and arm64) is built and attached to the same draft (`server-image`).
+#
 # Every action is pinned to a commit; the tag it was taken from is in the trailing comment.
 name: release
 
@@ -293,6 +295,68 @@ jobs:
     with:
       version: ${{ needs.macos-build.outputs.version }}
 
+  # 5) The company server image, one file per architecture, for a server with no internet to load (`docker load`).
+  # Same version as the desktop program; built natively on each architecture's runner, started once to see it comes
+  # up, then attached to the draft with its SHA-256. No signing credential here.
+  server-image:
+    if: ${{ inputs.draft-release }}       # it attaches to the draft; without one there is nothing to attach to
+    needs: release
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: write      # attach to the draft
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: iyulab/bohm-works
+          ref: ${{ inputs.ref }}
+          path: src
+          submodules: recursive
+          token: ${{ secrets.RELEASE_TOKEN }}
+          persist-credentials: false   # the token is needed only to fetch; later steps must not read it
+
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - id: version
+        run: echo "version=$(jq -r .version src/bohm-browser/tauri.conf.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the image file
+        run: sh src/bohm-runtime/server/build-image.sh "${{ steps.version.outputs.version }}" "${{ matrix.arch }}"
+
+      # Load the file as a server would, start it with no network, and wait for the administration address it prints.
+      - name: Start it once
+        env:
+          FILE: src/bohm-runtime/server/bohm-server-${{ steps.version.outputs.version }}-${{ matrix.arch }}.tar
+          IMAGE: bohm-server:${{ steps.version.outputs.version }}
+        run: |
+          docker image rm "$IMAGE"
+          docker load -i "$FILE"
+          docker run -d --name bohm --network none "$IMAGE"
+          for _ in $(seq 60); do
+            if docker logs bohm 2>&1 | grep -q 'Administration address'; then docker rm -f bohm; exit 0; fi
+            sleep 1
+          done
+          docker logs bohm
+          exit 1
+
+      - name: Attach to the draft
+        working-directory: src/bohm-runtime/server
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: bohm-server-${{ steps.version.outputs.version }}-${{ matrix.arch }}.tar
+        run: |
+          sha256sum "$NAME" > "$NAME.sha256"
+          gh release upload "v${{ steps.version.outputs.version }}" "$NAME" "$NAME.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+
   # The installer keeps the name the site and the updater ask for.
   installer-name:
     needs: [build, release]
@@ -308,7 +372,7 @@ jobs:
   # This run's own artifacts are not kept past it (tauri-release removes its own).
   cleanup:
     if: ${{ always() }}
-    needs: [build, release, macos-build, macos-sign]
+    needs: [build, release, macos-build, macos-sign, server-image]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
