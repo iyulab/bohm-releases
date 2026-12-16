@@ -322,18 +322,31 @@ jobs:
           token: ${{ secrets.RELEASE_TOKEN }}
           persist-credentials: false   # the token is needed only to fetch; later steps must not read it
 
+      # A fix release can be cut from sources older than the server image; those have nothing to build here.
+      - id: server
+        run: |
+          if [ -f src/bohm-runtime/server/build-image.sh ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::These sources have no server image; nothing is built or attached."
+          fi
+
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+        if: ${{ steps.server.outputs.present }}
         with:
           dotnet-version: '10.0.x'
 
       - id: version
+        if: ${{ steps.server.outputs.present }}
         run: echo "version=$(jq -r .version src/bohm-browser/tauri.conf.json)" >> "$GITHUB_OUTPUT"
 
       - name: Build the image file
+        if: ${{ steps.server.outputs.present }}
         run: sh src/bohm-runtime/server/build-image.sh "${{ steps.version.outputs.version }}" "${{ matrix.arch }}"
 
       # Load the file as a server would, start it with no network, and wait for the administration address it prints.
       - name: Start it once
+        if: ${{ steps.server.outputs.present }}
         env:
           FILE: src/bohm-runtime/server/bohm-server-${{ steps.version.outputs.version }}-${{ matrix.arch }}.tar
           IMAGE: bohm-server:${{ steps.version.outputs.version }}
@@ -349,6 +362,7 @@ jobs:
           exit 1
 
       - name: Attach to the draft
+        if: ${{ steps.server.outputs.present }}
         working-directory: src/bohm-runtime/server
         env:
           GH_TOKEN: ${{ github.token }}
